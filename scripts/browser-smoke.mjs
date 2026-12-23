@@ -14,8 +14,10 @@ const profile = await mkdtemp(join(tmpdir(), 'responsive-simulator-'));
 const testExtension = await mkdtemp(join(tmpdir(), 'responsive-simulator-fixture-'));
 await cp(extension, testExtension, { recursive: true });
 const manifest = JSON.parse(await readFile(join(testExtension, 'manifest.json'), 'utf8'));
+assert.deepEqual(manifest.host_permissions, ['http://*/*', 'https://*/*']);
+assert.equal(manifest.optional_host_permissions, undefined);
 delete manifest.optional_host_permissions;
-manifest.host_permissions = ['http://127.0.0.1/*'];
+manifest.host_permissions = ['http://127.0.0.1/*', 'http://localhost/*'];
 if (process.env.EXTERNAL_FRAME_URL) manifest.host_permissions.push(`${new URL(process.env.EXTERNAL_FRAME_URL).origin}/*`);
 await writeFile(join(testExtension, 'manifest.json'), JSON.stringify(manifest, null, 2));
 const server = createServer((request, response) => {
@@ -52,6 +54,7 @@ try {
   const result = await cdp.send('Extensions.loadUnpacked', { path: testExtension });
   const extensionId = result.id;
   const page = await browser.newPage();
+  await page.setViewportSize({ width: 1100, height: 700 });
   await manager.locator('extensions-item').waitFor();
   assert.deepEqual(await manager.locator('extensions-item').evaluate((element) => element.data.manifestErrors), []);
   const source = await browser.newPage();
@@ -77,6 +80,29 @@ try {
   }));
   assert.equal(viewport.width, 390);
   assert.equal(viewport.height, 844);
+  const mockupFits = async () => {
+    const bounds = await page.locator('.preview-stage').boundingBox();
+    const mockup = await page.locator('.device-wrap').boundingBox();
+    assert.ok(mockup.x >= bounds.x && mockup.y >= bounds.y);
+    assert.ok(mockup.x + mockup.width <= bounds.x + bounds.width + 1);
+    assert.ok(mockup.y + mockup.height <= bounds.y + bounds.height + 1);
+    assert.equal(await page.locator('.preview-stage').evaluate((element) => element.scrollHeight <= element.clientHeight), true);
+    return mockup;
+  };
+  await mockupFits();
+  const original = await mockupFits();
+  await page.setViewportSize({ width: 900, height: 550 });
+  await page.waitForFunction(() => {
+    const stage = document.querySelector('.preview-stage');
+    const mockup = document.querySelector('.device-wrap');
+    return stage.getBoundingClientRect().height < 600 && mockup.getBoundingClientRect().height < 500;
+  });
+  assert.ok((await mockupFits()).height < original.height);
+  await page.setViewportSize({ width: 1100, height: 700 });
+  await page.getByRole('combobox', { name: 'Zoom' }).selectOption('125');
+  await page.waitForFunction(() => document.querySelector('.preview-stage').scrollHeight > document.querySelector('.preview-stage').clientHeight);
+  await page.getByRole('combobox', { name: 'Zoom' }).selectOption('fit');
+  await page.waitForFunction(() => document.querySelector('.preview-stage').scrollHeight <= document.querySelector('.preview-stage').clientHeight);
   const mobile = await frame.locator('body').evaluate(() => window.fixture);
   assert.match(mobile.ua, /Android/);
   assert.match(mobile.requestUA, /Android/);
@@ -90,6 +116,12 @@ try {
   const scale = iframeBox.width / Number(await page.locator('iframe').getAttribute('width'));
   await page.mouse.click(iframeBox.x + (linkBox.x + linkBox.width / 2) * scale, iframeBox.y + (linkBox.y + linkBox.height / 2) * scale);
   await frame.getByRole('heading', { name: 'Fixture responsiva' }).waitFor();
+  await page.waitForFunction(() => document.querySelector('iframe')?.getBoundingClientRect().width > 0);
+  await frame.locator('body').waitFor();
+  for (let attempt = 0; attempt < 30; attempt++) {
+    if (await frame.locator('body').evaluate(() => location.hash === '#section')) break;
+    await page.waitForTimeout(100);
+  }
   assert.equal(await frame.locator('body').evaluate(() => location.hash), '#section');
   assert.equal(await frame.locator('body').evaluate(() => devicePixelRatio), 3);
   assert.equal(await page.locator('iframe').getAttribute('width'), '390');
@@ -106,13 +138,15 @@ try {
 
   if (process.env.TEST_TAB !== '0') {
     const blocked = `http://localhost:${server.address().port}/blocked`;
+    const blockedOrigin = `http://localhost:${server.address().port}`;
+    await page.evaluate((origin) => chrome.storage.local.set({ 'responsive-simulator:frame-disabled': [origin] }), blockedOrigin);
     await page.getByRole('textbox', { name: 'URL do site' }).fill(blocked);
     await page.getByRole('button', { name: 'Abrir', exact: true }).click();
     const frameId = await page.locator('iframe').elementHandle().then((handle) => handle.contentFrame());
     await frameId.waitForURL('chrome-error://chromewebdata/', { timeout: 10000 });
-    await page.getByText('O site não aparece ou mostra “conexão recusada”?').waitFor();
+    await page.getByText(/A moldura é habilitada automaticamente/).waitFor();
     const tabPromise = browser.waitForEvent('page');
-    await page.getByRole('button', { name: 'Abrir site em aba real' }).click();
+    await page.getByRole('button', { name: 'Abrir aba real' }).click();
     const tab = await tabPromise;
     await tab.waitForURL(blocked);
     await tab.getByRole('heading', { name: 'Fixture responsiva' }).waitFor();
@@ -124,7 +158,7 @@ try {
     await page.getByRole('textbox', { name: 'URL do site' }).fill(`${url}/blocked`);
     await page.getByRole('button', { name: 'Abrir', exact: true }).click();
     await page.frameLocator('iframe').getByRole('heading', { name: 'Fixture responsiva' }).waitFor();
-    await page.getByRole('button', { name: 'Revogar acesso a este site' }).waitFor();
+    await page.getByRole('button', { name: 'Desativar neste site' }).waitFor();
     const tabId = await page.evaluate(async () => (await chrome.tabs.getCurrent()).id);
     const rules = (await page.evaluate(() => chrome.declarativeNetRequest.getSessionRules())).filter((rule) => rule.id === tabId + 1);
     assert.equal(rules.length, 1);
@@ -148,14 +182,14 @@ try {
     await ordinaryFrame.waitForURL('chrome-error://chromewebdata/', { timeout: 10000 });
     await ordinary.close();
     await page.bringToFront();
-    await page.getByRole('button', { name: 'Revogar acesso a este site' }).click();
+    await page.getByRole('button', { name: 'Desativar neste site' }).click();
     assert.deepEqual((await page.evaluate(() => chrome.declarativeNetRequest.getSessionRules())).filter((rule) => rule.id === tabId + 1), []);
   }
   if (process.env.EXTERNAL_FRAME_URL) {
     await page.getByRole('textbox', { name: 'URL do site' }).fill(process.env.EXTERNAL_FRAME_URL);
     await page.getByRole('button', { name: 'Abrir', exact: true }).click();
     const externalFrame = page.frameLocator('iframe');
-    await page.getByRole('button', { name: 'Revogar acesso a este site' }).waitFor();
+    await page.getByRole('button', { name: 'Desativar neste site' }).waitFor();
     await page.waitForFunction(() => document.querySelector('iframe')?.getAttribute('src')?.includes('__responsive_simulator__'));
     await externalFrame.locator('title').waitFor({ state: 'attached', timeout: 20000 });
     assert.match(await externalFrame.locator('title').textContent(), /HyBrasil/i);
@@ -179,6 +213,11 @@ try {
       logo: getComputedStyle(document.querySelector('.logo')).display,
     })));
   }
+  await page.setViewportSize({ width: 400, height: 700 });
+  await page.getByRole('button', { name: 'Abrir controles' }).click();
+  await page.getByRole('textbox', { name: 'URL do site' }).waitFor();
+  await page.getByRole('button', { name: 'Fechar sidebar' }).click();
+  await page.getByRole('button', { name: 'Abrir controles' }).waitFor();
   console.log('Chrome: extensão carregada sem erros de manifesto, iframe responsivo, rotação e presets persistidos; aba real e escopo da moldura testados.');
 } finally {
   await browser?.close();

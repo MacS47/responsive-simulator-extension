@@ -115,7 +115,8 @@ async function disableFrame(request: Extract<PreviewRequest, { type: 'disable-fr
     if (origin) {
       const id = frameScriptId(origin);
       const registered = await chrome.scripting.getRegisteredContentScripts();
-      if (registered.some((script) => script.id === id)) await chrome.scripting.unregisterContentScripts({ ids: [id] });
+      const rules = await chrome.declarativeNetRequest.getSessionRules();
+      if (registered.some((script) => script.id === id) && !rules.some((rule) => rule.condition.urlFilter === `|${origin}/`)) await chrome.scripting.unregisterContentScripts({ ids: [id] });
     }
   }
   return { ok: true };
